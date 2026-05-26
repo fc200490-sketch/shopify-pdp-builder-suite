@@ -36,10 +36,12 @@ Ogni fase deve aprirsi con una riga isolata `<wsa-phase id="<id>" />` come **PRI
 | Fase                                          | Tag                                       |
 | --------------------------------------------- | ----------------------------------------- |
 | 1 — Input validation                          | `<wsa-phase id="input-validation" />`     |
-| 2 — Fetch della pagina                        | `<wsa-phase id="fetch-page" />`           |
+| 2 — Source resolution (fetch o fast-path)     | `<wsa-phase id="fetch-page" />`           |
 | 3 — Riconoscimento piattaforma                | `<wsa-phase id="platform-detection" />`   |
 | 4 — Analisi semantica sezioni                 | `<wsa-phase id="section-analysis" />`     |
+| 4.5 — Consolidazione CTA                      | `<wsa-phase id="cta-consolidation" />`    |
 | 5 — Generazione Liquid + push                 | `<wsa-phase id="liquidify-push" />`       |
+| 5.5 — Destinazione publish (new vs assign)    | `<wsa-phase id="publish-destination" />`  |
 | 6 — Verifica finale                           | `<wsa-phase id="final-check" />`          |
 
 ### AskUserQuestion
@@ -52,22 +54,35 @@ Vietato usare termini come: annullat-, interrott-, cancellat-, ferm-, sospes-, a
 
 ### Tool obbligatori per questa skill
 
-- `WebFetch` (Phase 2) — scaricare HTML da URL
-- `Bash` con `curl` (Phase 2 fallback) — se WebFetch fallisce su Cloudflare/JS challenges
+- `WebFetch` (Phase 2.4) — scaricare HTML da URL (solo quando NON si attiva il fast-path tema)
+- `Bash` con `curl` (Phase 2.4 fallback) — se WebFetch fallisce su Cloudflare/JS challenges
 - `Read` / `Write` (Phase 5) — leggere library + scrivere sezioni Liquid
-- `mcp__working_suite_shopify_admin__*` (Phase 5) — push file Liquid sul tema dell'utente
+
+**MCP tool Working Suite** (forniti via `mcp__working_suite__*` e `mcp__working_suite_shopify_admin__*`):
+
+| Tool                                                   | Quando                          | Note |
+|--------------------------------------------------------|----------------------------------|------|
+| `mcp__working_suite_shopify_admin__check_connection`   | Phase 2.1                       | Verifica Custom App + restituisce theme_id |
+| `mcp__working_suite_shopify_admin__detect_page_builder`| Phase 2.2 (correttivo #2)       | Theme fast-path candidacy + matched_files |
+| `mcp__working_suite__list_section_definitions`         | Phase 5.2a                      | Library lookup (marketplace + workspace) |
+| `mcp__working_suite__create_private_section`           | Phase 5.2b                      | Workspace-private section per custom Liquid |
+| `mcp__working_suite_shopify_admin__push_theme_asset`   | Phase 5.2c + 5.3                | Push file Liquid + template JSON sul tema |
+| `mcp__working_suite__list_page_schemas`                | Phase 5.5 (correttivo #7)       | Enumera pagine esistenti per "attach existing" |
+| `mcp__working_suite__create_page_schema`               | Phase 5.4 (publish_mode=new)    | Crea nuova page_schema nel workspace |
+| `mcp__working_suite__add_section_instance`             | Phase 5.4 (entrambi i modi)     | Aggiunge sezione alla page_schema target |
+| `mcp__working_suite__finalize_import`                  | Phase 5.6 + "Errore standard"   | Chiude la builder_imports row (status terminale) |
 
 ### Reference file (leggere prima di iniziare la fase corrispondente)
 
-- `references/platform-detection.md` (Phase 3) — heuristic per riconoscere PageFly/GemPages/Funnelish/HeyFlow/Shopify nativo
-- `references/section-detection.md` (Phase 4) — come dividere il DOM in sezioni semantiche
-- `references/liquidify-rules.md` (Phase 5) — HTML chunk → Liquid + `{% schema %}` block
+- `references/platform-detection.md` (Phase 2.2 + Phase 3) — heuristic per riconoscere PageFly/GemPages/Replo/Funnelish/HeyFlow/Shopify nativo, incluso il **theme fast-path branch** (correttivo #2)
+- `references/section-detection.md` (Phase 4) — come dividere il DOM in sezioni semantiche, incluso il **fast-path mode** che usa i file Liquid del tema come boundary
+- `references/liquidify-rules.md` (Phase 5) — HTML chunk → Liquid + `{% schema %}` block, incluso il **Analytics injection template** (correttivo #6, obbligatorio su ogni CTA)
 - `references/library-mapping.md` (Phase 5) — quando usare sezione library vs creare custom workspace-private
 - `../create-new-pdp/references/auth-pattern.md` (Phase 5) — auth Shopify (Custom App access token)
 - `../create-new-pdp/references/selective-push.md` (Phase 5) — pattern push selettivo + retry
 - `../create-new-pdp/references/section-schema-patterns.md` (Phase 5) — editability hard rule
 - `../create-new-pdp/references/section-naming.md` (Phase 5) — filename convention `<store>-<page>-<NN>-<slug>.liquid`
-- `../create-new-pdp/references/analytics-instrumentation.md` (Phase 5) — tracking `data-wsa-cta-id`
+- `../create-new-pdp/references/analytics-instrumentation.md` (Phase 5) — tracking `data-wsa-cta-id` (canonical doc; liquidify-rules.md §"Analytics injection template" è la versione import-specific con auto-derivazione cta_id)
 
 ---
 
@@ -93,27 +108,60 @@ Vietato usare termini come: annullat-, interrott-, cancellat-, ferm-, sospes-, a
 
 ---
 
-## Phase 2 — Fetch della pagina
+## Phase 2 — Source resolution (fetch o fast-path tema)
 
 `<wsa-phase id="fetch-page" />`
 
-**Goal**: ottenere l'HTML grezzo della pagina sorgente.
+**Goal**: ottenere il sorgente da cui estrarre le sezioni. **Tre modalità** (correttivo #2):
+1. **Theme fast-path**: leggi il Liquid esistente sul tema dello store (gratis, deterministico).
+2. **HTML paste / builder export**: l'operatore ha già fornito il contenuto.
+3. **URL fetch**: scarica l'HTML pubblico via WebFetch / curl.
 
 **Cosa fai:**
-1. Se `source_kind === "html_paste"`: l'HTML è già nel contesto come `source_html`. Vai direttamente a Phase 3.
-2. Se `source_kind === "url"`:
-   - Usa `WebFetch` con `url: source_url` e `prompt: "Restituisci l'HTML completo della pagina così com'è — non riassumere, non interpretare. Mantieni tutti i tag, attributi data-*, classi, script src, meta tag."`
-   - Se `WebFetch` fallisce (timeout, 403 Cloudflare challenge, JS rendering required), fallback con:
-     ```bash
-     curl -sL -A "Mozilla/5.0 (WorkingSuite Importer/1.0)" --max-time 20 "<source_url>"
-     ```
-   - Se anche curl fallisce: chiedi all'operatore via `AskUserQuestion` se vuole:
-     - "Riprova fetch (potrebbe essere temporaneo)"
-     - "Incolla l'HTML manualmente" — l'operatore apre la pagina nel browser, Save As HTML, paste nel prossimo messaggio
-3. Salva l'HTML in memoria (variabile interna). NON salvare su disco — è dato temporaneo del contesto chat.
-4. Avvisa l'operatore: "Pagina scaricata, {size_kb} KB. Procedo all'analisi."
 
-**Validation:**
+### 2.1 Verifica auth Shopify upfront
+
+Chiama `mcp__working_suite_shopify_admin__check_connection` con `store_id` dal contesto. Salva `theme_id` dalla risposta (servirà nelle phase successive). Se la connessione fallisce, STOP con errore — l'import non può procedere senza un tema target.
+
+### 2.2 Fast-path candidacy (correttivo #2)
+
+**Quando applicabile**: `source_kind === "url"` E (il dominio della source_url corrisponde a quello dello store OPPURE l'operatore sta esplicitamente re-importando una pagina del SUO store dal builder esterno).
+
+Se applicabile, chiama `mcp__working_suite_shopify_admin__detect_page_builder`:
+```
+store_id:             <contesto>
+theme_id:             <da check_connection>
+confidence_threshold: 0.7
+```
+
+Se la risposta ha `fast_path_recommended === true`:
+- Comunica all'operatore: "Detect: **{platform}** sul tema esistente ({matched_files.length} file Liquid). Salto il fetch dell'URL e leggo il Liquid direttamente dal tema."
+- Salva `matched_files` e `platform` per Phase 3/4 (Phase 3 diventa quasi un no-op, Phase 4 usa i file come boundary).
+- **Skip 2.3 e 2.4**. Vai a Phase 3.
+
+Se `fast_path_recommended === false` o fast-path non applicabile → procedi al 2.3.
+
+### 2.3 Source non-URL (paste/export)
+
+Se `source_kind === "html_paste"`: l'HTML è già nel contesto come `source_html`. Vai direttamente a Phase 3.
+
+Se `source_kind === "builder_export"`: il file export è già nel contesto (`source_export_filename` + content). Vai a Phase 3 — il section detection lo gestirà.
+
+### 2.4 URL fetch (fallback path)
+
+Se `source_kind === "url"` e non in fast-path:
+- Usa `WebFetch` con `url: source_url` e `prompt: "Restituisci l'HTML completo della pagina così com'è — non riassumere, non interpretare. Mantieni tutti i tag, attributi data-*, classi, script src, meta tag."`
+- Se `WebFetch` fallisce (timeout, 403 Cloudflare challenge, JS rendering required), fallback con:
+  ```bash
+  curl -sL -A "Mozilla/5.0 (WorkingSuite Importer/1.0)" --max-time 20 "<source_url>"
+  ```
+- Se anche curl fallisce: chiedi all'operatore via `AskUserQuestion` se vuole:
+  - "Riprova fetch (potrebbe essere temporaneo)"
+  - "Incolla l'HTML manualmente" — l'operatore apre la pagina nel browser, Save As HTML, paste nel prossimo messaggio
+- Salva l'HTML in memoria (variabile interna). NON salvare su disco — è dato temporaneo del contesto chat.
+- Avvisa l'operatore: "Pagina scaricata, {size_kb} KB. Procedo all'analisi."
+
+**Validation (solo per URL fetch path):**
 - Se HTML < 1 KB → pagina sospetta (forse 404 / empty body). Avvisa e chiedi conferma.
 - Se HTML > 5 MB → troppa roba (forse upload sbagliato). Avvisa e chiedi conferma.
 
@@ -123,19 +171,29 @@ Vietato usare termini come: annullat-, interrott-, cancellat-, ferm-, sospes-, a
 
 `<wsa-phase id="platform-detection" />`
 
-**Goal**: identificare quale tool ha generato la pagina sorgente (PageFly v3, PageFly v4, GemPages, Shopify default, Funnelish, HeyFlow, unknown).
+**Goal**: identificare quale tool ha generato la pagina sorgente (PageFly v3, PageFly v4, GemPages, Replo, Shopify default, Funnelish, HeyFlow, unknown). Se la Phase 2 ha attivato il **theme fast-path**, gran parte del lavoro è già stato fatto.
 
 **Cosa fai:**
-1. Leggi `references/platform-detection.md` per le heuristic complete.
-2. Cerca nell'HTML:
-   - `<meta name="generator" content="…">`
-   - Script src patterns (`pagefly.io`, `gempages.app`, `funnelish.com`, `heyflow.com`)
-   - Specific CSS class patterns (es. `pf-*` per PageFly, `gp-*` per GemPages)
-   - `<link rel="canonical">` host
-3. Output: una di queste etichette:
-   - `pagefly` | `gempages` | `shopify_native` | `funnelish` | `heyflow` | `unknown`
-4. Comunica all'operatore in 1 riga: "Pagina identificata come **{platform}**. Procedo all'analisi semantica."
-5. **Non chiedere conferma**. Vai direttamente a Phase 4 (la piattaforma è solo info utile, non blocca nulla).
+
+### 3.1 Se Phase 2 è andata in fast-path (theme read)
+
+`platform` è già noto (l'ha restituito `detect_page_builder`). Salta tutto lo scan HTML. Vai direttamente al 3.3.
+
+### 3.2 Altrimenti — HTML signal scan
+
+Leggi `references/platform-detection.md` per le heuristic complete. Cerca nell'HTML:
+- `<meta name="generator" content="…">`
+- Script src patterns (`pagefly.io`, `gempages.app`, `replo.app`, `funnelish.com`, `heyflow.com`)
+- Specific CSS class patterns (es. `pf-*` per PageFly, `gp-*` per GemPages, `replo-*` per Replo)
+- `<link rel="canonical">` host
+
+Output: una di queste etichette: `pagefly` | `gempages` | `replo` | `shopify_native` | `funnelish` | `heyflow` | `unknown`.
+
+### 3.3 Comunicazione
+
+Comunica all'operatore in 1 riga: "Pagina identificata come **{platform}**. Procedo all'analisi semantica."
+
+**Non chiedere conferma**. Vai direttamente a Phase 4 (la piattaforma è solo info utile, non blocca nulla).
 
 ---
 
@@ -182,7 +240,97 @@ Vietato usare termini come: annullat-, interrott-, cancellat-, ferm-, sospes-, a
    ```
    Opzioni: "Procedi", "Mostra dettagli di una sezione", "Indietro".
 
-5. Su "Procedi" → Phase 5.
+5. Su "Procedi" → **Phase 4.5** (CTA consolidation, vedi sotto).
+
+---
+
+## Phase 4.5 — Consolidazione CTA (correttivo #5)
+
+`<wsa-phase id="cta-consolidation" />`
+
+**Goal**: la pagina importata deve avere **UNA SOLA** CTA finale prominente —
+quella che porta a checkout o all'azione principale. Le pagine sorgenti (PDP,
+advertorial, listicle) hanno spesso 3-5 CTA inline scaricate dal builder
+originale, ognuna con URL diverso, label diverso, posizione diversa.
+L'operatore deve scegliere UNA destinazione canonica e la skill consolida.
+
+**Cosa fai**:
+
+### 4.5.1 Inventario CTA estratte
+
+Scansiona la lista di sezioni prodotta in Phase 4 e raccogli le CTA:
+- Ogni `extracted_fields` che contiene `cta_url` o `cta_label`
+- Mantieni: `section_index`, `section_kind`, `cta_url`, `cta_label`,
+  `cta_position` (hero / mid / closing — derivabile dalla posizione nella pagina)
+
+Se ci sono 0 CTA → skip a Phase 5 (niente da consolidare).
+Se c'è 1 CTA → tieni quella, vai a 4.5.3 per confermare la destinazione.
+
+### 4.5.2 Chiedi destinazione canonica
+
+Usa `AskUserQuestion`:
+
+```
+Domanda: "Ho trovato {N} CTA nella pagina sorgente. Dove deve puntare la CTA
+        finale di {target_title}? (Tutte le CTA della pagina importata
+        useranno questa destinazione canonica.)"
+Header:  "Destinazione CTA"
+Options:
+  - "Auto: usa la CTA più frequente nella sorgente ({most_common_url})"
+  - "Checkout diretto: /checkout?<query con product handle>"
+  - "PDP del prodotto: <suggerito dal contesto se page_type=advertorial>"
+  - "Indietro"
+```
+
+Se l'operatore scegli "Auto" e c'è ambiguità (più URL con stesso count) → fallback su quello con più click-prone label (es. "Acquista", "Add to cart", "Compra ora") o sul primo in ordine di posizione.
+
+### 4.5.3 Conferma con l'operatore
+
+Mostra:
+```
+CTA finale impostata su: {chosen_url}
+Etichetta default: "{primary_label}"  ← di solito "Acquista ora" o equivalente del primary
+Posizione raccomandata: "closing"   (alla fine della pagina)
+```
+
+`AskUserQuestion`:
+- "Conferma e procedi"
+- "Cambia label"  (poi un'altra `AskUserQuestion` con label suggerite + custom via fallback "Other")
+- "Cambia destinazione"  (ripeti 4.5.2)
+
+### 4.5.4 Applica consolidazione alla lista sezioni
+
+Modifica in-memory la lista di sezioni (`section_objects[]` della Phase 4):
+
+1. Per ogni sezione che NON è l'ultima `cta_band` (o equivalente):
+   - **Rimuovi** `cta_url` e `cta_label` dai suoi `extracted_fields`
+   - Se quella sezione aveva `kind === "cta_band"` o `kind === "hero"` con CTA dominante, **degrada** il `kind` a `image_text` (per `hero`) o `rich_text` (per `cta_band`) — la sezione resta visuale ma senza un bottone azione
+
+2. **Garantisci una sezione CTA finale**:
+   - Se l'ultima sezione È già una `cta_band` → aggiorna i suoi `extracted_fields` con `cta_url = chosen_url`, `cta_label = primary_label`, `cta_position = "closing"`, `cta_id = "import-closing-buy"`
+   - Altrimenti **inserisci** una sezione `cta_band` sintetica alla fine:
+     ```json
+     {
+       "kind": "cta_band",
+       "title_for_human": "CTA finale (aggiunta da skill consolidation)",
+       "html_chunk": null,
+       "extracted_fields": {
+         "headline": "<derivato dal target_title>",
+         "cta_url": "<chosen_url>",
+         "cta_label": "<primary_label>",
+         "cta_position": "closing",
+         "cta_id": "import-closing-buy",
+         "background_color": "#000000"
+       },
+       "suggested_library_slug": "cta-band-basic",
+       "confidence": 1.0,
+       "synthetic": true
+     }
+     ```
+
+3. Comunica all'operatore: "Consolidate {N} CTA → 1 sola finale che punta a {chosen_url}. Procedo alla generazione Liquid."
+
+### 4.5.5 Vai a Phase 5.
 
 ---
 
@@ -250,20 +398,98 @@ Struttura JSON:
 
 Push del template via stesso pattern.
 
-### 5.4 Crea page_schema in Working Suite
+### 5.4 Crea page_schema OPPURE attacca a esistente (correttivo #7)
 
-Usa `mcp__working_suite__create_page_schema` (NB: la skill `import-page` ha created_via='skill_import_page' — l'adapter Gate 2-4 lo gestisce).
+Prima di toccare il DB, chiama **Phase 5.5** (publish destination — vedi sotto). Quella phase mette nel contesto due variabili:
+- `publish_mode: "new_page" | "attach_existing"`
+- `target_page_schema_id: <uuid o null>`
 
-Parametri:
-- `workspace_id`, `store_id`, `page_type`, `slug`, `title` (dal contesto)
-- `created_via: "skill_import_page"`
-- `source_metadata: { import_id, source_kind, source_url, detected_platform, sections_count }`
+In base a quello:
 
-Per ogni section_instance, chiama `mcp__working_suite__add_section_instance` con il filename pushato + section_definition_id corretto + field_values estratti.
+**Se `publish_mode === "new_page"`** (default):
+- Chiama `mcp__working_suite__create_page_schema` (la skill `import-page` ha created_via='skill_import_page' — l'adapter Gate 2-4 lo gestisce).
+- Parametri:
+  - `workspace_id`, `store_id`, `page_type`, `slug`, `title` (dal contesto)
+  - `created_via: "skill_import_page"`
+  - `source_metadata: { import_id, source_kind, source_url, detected_platform, sections_count }`
+- Salva il `page_schema_id` ritornato come `target_page_schema_id`.
 
-### 5.5 Update audit log
+**Se `publish_mode === "attach_existing"`**:
+- `target_page_schema_id` è già nel contesto (settato dalla 5.5).
+- NON creare un nuovo `page_schema` — riusi quello esistente.
 
-Chiama `mcp__working_suite__finalize_import` con `import_id` (dal contesto) + `page_schema_id` (appena creato).
+In entrambi i casi, per ogni section_instance generata, chiama `mcp__working_suite__add_section_instance` con il `target_page_schema_id` + filename pushato + section_definition_id corretto + field_values estratti.
+
+**Position offset in attach mode**: se il page_schema esistente ha già N sezioni, le nuove vanno aggiunte da position N in poi. `add_section_instance` con `position: null` fa auto-append in coda — comportamento corretto.
+
+### 5.6 Update audit log
+
+Chiama `mcp__working_suite__finalize_import` con `import_id` (dal contesto) + `page_schema_id` (= `target_page_schema_id`).
+
+---
+
+## Phase 5.5 — Destinazione publish (correttivo #7)
+
+`<wsa-phase id="publish-destination" />`
+
+**Goal**: chiedere all'operatore se la pagina importata diventa una **nuova** pagina nel workspace o se le sezioni vanno **aggiunte** a una pagina esistente (es. l'operatore vuole arricchire una PDP che ha già con sezioni nuove dall'import). **Eseguita PRIMA di Phase 5.4** (la create/attach decision determina cosa chiamare).
+
+**Cosa fai**:
+
+### 5.5.1 Chiedi modalità
+
+Usa `AskUserQuestion`:
+
+```
+Domanda: "Le sezioni importate vanno in una NUOVA pagina o assegnate a una pagina ESISTENTE di {store_domain}?"
+Header:  "Destinazione"
+Options:
+  - "Nuova pagina: crea '{target_title}' a /pages/{target_slug}"
+  - "Pagina esistente: assegna le sezioni a una page_schema già nel workspace"
+  - "Indietro: riapri Phase 4.5"
+```
+
+### 5.5.2a Se "Nuova pagina"
+
+- Imposta `publish_mode = "new_page"`, `target_page_schema_id = null`.
+- Vai a Phase 5.4.
+
+### 5.5.2b Se "Pagina esistente"
+
+1. Chiama `mcp__working_suite__list_page_schemas` con:
+   ```
+   store_id:  <dal contesto>
+   page_type: <target_page_type>   ← filtra solo pagine dello stesso tipo
+   limit:     50
+   ```
+
+2. Se `count === 0`:
+   - Comunica all'operatore: "Nessuna pagina esistente di tipo {target_page_type} su {store_domain}. Vado in modalità 'Nuova pagina'."
+   - Imposta `publish_mode = "new_page"`. Vai a Phase 5.4.
+
+3. Se `count >= 1`:
+   - Costruisci le opzioni `AskUserQuestion` (max 3 + "Other" per indietro):
+     ```
+     Domanda: "A quale pagina esistente assegnare le {N_sections} sezioni importate?"
+     Header:  "Pagina target"
+     Options:
+       - "{page[0].title} ({page[0].section_count} sezioni esistenti, {page[0].status})"
+       - "{page[1].title} (...)"
+       - "{page[2].title} (...)"
+       - (fallback "Other": l'operatore inserisce slug o id manualmente)
+     ```
+   - Se ci sono > 3 pagine, ordina per `last_published_at desc` e mostra le top 3.
+
+4. Sulla scelta:
+   - Imposta `target_page_schema_id = <id della pagina scelta>`
+   - `publish_mode = "attach_existing"`
+   - Comunica: "Le {N_sections} sezioni saranno aggiunte in coda a **{page.title}**. Procedo al push e all'INSERT."
+   - Vai a Phase 5.4.
+
+### 5.5.3 Garanzie
+
+- L'operatore può sempre tornare indietro a Phase 4.5 ("Indietro") senza side effects (5.5 non scrive nulla sul DB).
+- Se sceglie "attach_existing" su una page_schema con `status='archived'` (non dovrebbe succedere perché list-page-schemas escluse), STOP con errore "page_schema archiviata, scegli un'altra".
 
 ---
 

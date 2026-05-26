@@ -81,13 +81,127 @@ Algoritmo (descrittivo, Claude lo applica come logica interna):
    - Field value lungo (50-200 char) senza HTML → `textarea`
    - Field value corto < 50 char → `text`
 
-5. **CTA tracking** (se la sezione ha CTA):
-   - Aggiungi setting `cta_id` (type `text`, default `import-{kind}-cta-{position}`,
-     label "ID stabile CTA"), come da
-     `../create-new-pdp/references/analytics-instrumentation.md`
-   - Aggiungi attributo `data-wsa-cta-id="{{ section.settings.cta_id | escape }}"`
-     all'`<a>` o `<button>` della CTA
-   - Aggiungi inline script per `wsa.track('cta_click', ...)` come pattern v1
+5. **CTA tracking** (se la sezione ha CTA) — vedi §"Analytics injection template" sotto. **Obbligatorio** su ogni sezione con CTA, anche se è la CTA consolidata di Phase 4.5.
+
+## Analytics injection template (correttivo #6)
+
+**Hard rule**: ogni sezione che genera (sia Modo A library-based che Modo B
+custom) DEVE includere, prima del `{% schema %}` block, lo snippet analytics
+sotto. Senza questo snippet la dashboard `/app/<ws>/analytics` non riceve gli
+eventi `cta_click` e l'attribuzione delle conversioni della pagina importata
+risulta vuota.
+
+Il pattern canonico è in `../create-new-pdp/references/analytics-instrumentation.md`;
+qui sotto la versione **import-specific** (con `cta_id` auto-derivato dal kind
++ posizione, in modo che re-import ripetuti producano lo stesso id stabile).
+
+### Snippet da emettere
+
+In coda al markup, **prima** del `{% schema %}` block:
+
+```liquid
+{%- comment -%}
+  Working Suite Analytics — auto-injected by import-page skill (correttivo #6).
+  Emits cta_click events for every element with data-wsa-cta-id.
+  The SDK (window.wsa) is auto-installed on stores registered in
+  analytics_sources — no separate install step.
+{%- endcomment -%}
+<script>
+  (function() {
+    if (!window.wsa) return;
+    var root = document.currentScript && document.currentScript.parentElement;
+    if (!root) return;
+    root.querySelectorAll('[data-wsa-cta-id]').forEach(function(el) {
+      el.addEventListener('click', function(e) {
+        var t = e.currentTarget;
+        window.wsa.track('cta_click', {
+          props: {
+            cta_id:       t.dataset.wsaCtaId,
+            cta_label:    (t.textContent || '').trim().slice(0, 200),
+            cta_position: t.dataset.wsaCtaPosition || null,
+            section_id:   {{ section.id | json }},
+            template:     {{ template.suffix | default: template.name | json }}
+          }
+        });
+      });
+    });
+  })();
+</script>
+```
+
+### Settings obbligatori da aggiungere allo `{% schema %}`
+
+Per ogni CTA della sezione, lo schema deve esporre QUATTRO settings (perché
+l'operatore possa modificarli dal theme editor senza editare Liquid):
+
+```json
+{ "type": "url",  "id": "cta_url",      "label": "Destinazione CTA",          "default": "<extracted o consolidated>" },
+{ "type": "text", "id": "cta_label",    "label": "Testo bottone CTA",          "default": "<extracted o consolidated>" },
+{ "type": "text", "id": "cta_id",       "label": "ID stabile (analytics)",     "default": "import-<kind>-<position>" },
+{ "type": "text", "id": "cta_position", "label": "Macro-zona (hero/mid/closing)", "default": "<derivato dalla position>" }
+```
+
+`cta_id` default rules (per assicurare stabilità su re-import):
+- Pagina con UNA CTA finale (post Phase 4.5 consolidation): `import-closing-buy`
+- Pagina con più sezioni che hanno CTA (raro, solo se l'operatore ha rifiutato
+  la consolidazione): `import-<kind>-<position>-<short_hash>` dove
+  `short_hash` = primi 4 char di `sha256(cta_url + cta_label)`.
+
+`cta_position` default rules:
+- Sezione index 0-1 della pagina → `"hero"`
+- Sezione nell'ultimo terzo della pagina → `"closing"`
+- Tutto il resto → `"mid"`
+
+### Markup CTA (esempio completo)
+
+```liquid
+<a
+  class="ws-import-cta ws-import-{{ section.settings.cta_position }}"
+  href="{{ section.settings.cta_url }}"
+  data-wsa-cta-id="{{ section.settings.cta_id | escape }}"
+  data-wsa-cta-position="{{ section.settings.cta_position | escape }}"
+>
+  {{ section.settings.cta_label | escape }}
+</a>
+
+{%- comment -%} ... analytics snippet sopra ... {%- endcomment -%}
+
+{% schema %}
+  {
+    "name": "Import — {kind}",
+    "settings": [
+      { "type": "url",  "id": "cta_url",      "label": "Destinazione CTA",          "default": "{chosen_url}" },
+      { "type": "text", "id": "cta_label",    "label": "Testo bottone CTA",         "default": "{primary_label}" },
+      { "type": "text", "id": "cta_id",       "label": "ID stabile (analytics)",    "default": "import-closing-buy" },
+      { "type": "text", "id": "cta_position", "label": "Macro-zona",                "default": "closing" }
+      // + altri settings derivati da extracted_fields ...
+    ]
+  }
+{% endschema %}
+```
+
+### Cosa NON emettere
+
+- Eventi diversi da `cta_click` — `page_view`, `scroll_depth`, `add_to_cart`,
+  `begin_checkout`, `purchase`, `funnel_abandon` sono **auto-gestiti** dal SDK
+  installato sul tema. Non duplicarli da Liquid.
+- `step_*` eventi — sono SOLO per la skill quiz. Le pagine importate via
+  import-page non sono quiz (per scope v1).
+- Tracking pixel di terze parti (FB pixel, GA4, ecc.) — il SDK Working Suite
+  ha già il routing; non serve injection diretta in Liquid.
+
+### Verifica post-push (Phase 6)
+
+Quando una sezione è pushata, l'operatore può aprire la pagina sul tema in
+preview e con DevTools → Network filtrare per `ingest`. Clic su una CTA →
+deve apparire una request POST a `/api/webhooks/ingest` con
+`{ "event":"cta_click", "props":{"cta_id":"import-closing-buy", ...} }`.
+
+Se non appare, debug:
+1. `window.wsa` esiste? (se no, lo store non ha analytics_source registrata —
+   stop, va configurato prima dell'import)
+2. L'elemento ha `data-wsa-cta-id` non vuoto?
+3. Lo `<script>` è dentro la sezione (non duplicato fuori)?
 
 ## Blocks (per sezioni ripetibili)
 

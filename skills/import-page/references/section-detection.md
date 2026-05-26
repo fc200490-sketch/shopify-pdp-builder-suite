@@ -23,6 +23,45 @@ ripetibili dentro la sezione).
 Non includere mai più di **un kind** per sezione. Se nel DOM trovi qualcosa di
 ambiguo (es. una hero che dentro ha già una griglia USP), separa in 2.
 
+## Fast-path mode (correttivo #2)
+
+**Quando**: Phase 2 ha attivato il fast-path (theme read) — vedi SKILL.md §2.2.
+In questa modalità NON hai un HTML grezzo; hai una lista di file Liquid già
+emessi dal page builder sul tema dello store. Ogni file = 1 sezione.
+
+**Strategia**:
+1. Per ogni `key` in `matched_files` (es. `sections/pf-hero-01.liquid`):
+   - Leggi il contenuto del file via Read tool (l'admin client di WS lo
+     espone come `sections/<filename>.liquid` sotto il path locale di
+     una directory temporanea che la skill controlla — chiedi all'operatore
+     di pull-are i file se non li hai). In alternativa, usa
+     `mcp__working_suite__push_theme_asset` solo per il push finale e
+     lascia che la skill ottenga il sorgente Liquid via il path interno
+     del builder runtime (il daemon WSA materializza un working dir con i
+     file del tema sotto `/tmp/wsa-import-<import_id>/`).
+2. Per ogni file Liquid:
+   - Il `kind` si deriva dal filename (regex `<prefix>-<kind>-NN.liquid`
+     o euristica sul `{% schema %}` block).
+   - Il `liquid_source` È il file stesso — NON serve generare nuovo Liquid;
+     riusalo direttamente.
+   - Gli `extracted_fields` si derivano dai default già presenti nello
+     `{% schema %}` block del file (campo `default` di ogni setting).
+   - `confidence` = 0.95 (è il sorgente canonico, non un guess su HTML).
+3. Skip le strategie heuristic per piattaforma sotto — non servono.
+
+**Vantaggio**: zero LLM inference su HTML, zero rischio di field extraction
+sbagliata. La sezione esce identica a com'era sul tema, l'operatore non
+vede regressioni visuali.
+
+**Quando NON funziona (fallback)**:
+- Il page builder usa un section_definition che non ha un `{% schema %}` ben
+  formato (raro, ma succede su versioni vecchie).
+- Le sezioni Liquid usano `<script>` dinamico che non si traduce nel nostro
+  schema (es. PageFly con block ripetuti via JS).
+
+In quei casi specifici, fai fallback al URL fetch (Phase 2 viene rieseguita
+in modalità non fast-path) e procedi con le strategie heuristic sotto.
+
 ## Strategia per piattaforma
 
 ### Quando `detected_platform === "shopify_native"`
